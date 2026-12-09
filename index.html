@@ -44,28 +44,12 @@ $('importEditor').onclick=()=>$('importFile').click();$('importFile').onchange=a
 $('replaceExisting').onchange=refreshImport;function clearImport(){incoming=null;$('importPreview').replaceChildren()}function closeImport(){$('transferImport').close();clearImport()}$('closeImport').onclick=closeImport;$('cancelImport').onclick=closeImport;$('transferImport').addEventListener('cancel',clearImport);$('applyImport').onclick=()=>{try{const n=applyTransfer(validTransfer(incoming),$('replaceExisting').checked);closeImport();summary=false;detailed=false;render();window.scrollTo(0,0);toast(n+' bed(s) imported. Verify clinical handover.')}catch(e){toast(e.message)}};
 
 
-const QR_PREFIX='KKUH1:',QR_PART=850,QR_LIMIT=80;
-function qrEncode(p){
- const bytes=transferBytes(p);let binary='';for(let i=0;i<bytes.length;i+=4096)binary+=String.fromCharCode(...bytes.subarray(i,i+4096));
- const data=btoa(binary),count=Math.ceil(data.length/QR_PART);if(count>QR_LIMIT)throw Error('Too much data for QR. Use the endorsement data file.');
- const id=crc32(bytes).toString(16).padStart(8,'0');return Array.from({length:count},(_,i)=>QR_PREFIX+id+':'+(i+1)+':'+count+':'+data.slice(i*QR_PART,(i+1)*QR_PART))
-}
-function qrCollect(current,text){
- const m=/^KKUH1:([0-9a-f]{8}):([1-9][0-9]?):([1-9][0-9]?):([A-Za-z0-9+/=]{1,850})$/.exec(text);
- if(!m)throw Error('Not a supported KKUH handover QR.');
- const [,id,ps,ns,part]=m,i=Number(ps),n=Number(ns);if(n>QR_LIMIT||i>n)throw Error('Invalid QR page.');
- if(current&&(current.id!==id||current.n!==n))throw Error('Different handover. Reset received pages before switching.');
- const result=current||{id,n,parts:new Map()};if(result.parts.has(i)&&result.parts.get(i)!==part)throw Error('Conflicting QR page. Reset and scan again.');
- result.parts.set(i,part);return result
-}
-function qrDecode(q){
- if(q.parts.size!==q.n)throw Error('Missing QR pages.');
- let b64='';for(let i=1;i<=q.n;i++)b64+=q.parts.get(i);
- let binary;try{binary=atob(b64)}catch{throw Error('Invalid QR payload.')}
- const bytes=Uint8Array.from(binary,c=>c.charCodeAt(0));
- if(crc32(bytes).toString(16).padStart(8,'0')!==q.id)throw Error('QR data integrity check failed.');
- return decodeTransfer(bytes)
-}
+const QR_PART=850,QR_LIMIT=80,QR_SERVICES=['','IM','GS','Cardio','Neurology','Others'],QR_AREAS=['Resus','Acute Care','Blue Team'],QR_SHIFTS=['Morning','Afternoon','Night'];
+function packQR(p){return [QR_AREAS.indexOf(p.area),QR_SHIFTS.indexOf(p.shift),p.created,p.exported,p.beds.map(({a,b,r})=>{const choices=r.complaintChoices.map(c=>[complaints.indexOf(c),...(r.complaintDetails[c]||[]).map(d=>detailOptions[c].indexOf(d))]);const canonical=r.complaintChoices.map(c=>c+((r.complaintDetails[c]||[]).length?' ('+r.complaintDetails[c].join(', ')+')':'')).concat(r.otherComplaint||[]).filter(Boolean).join(' / ');return [a===p.area?0:a==='Acute Care'?1:2,b,choices,r.pending.reduce((m,t)=>m|(1<<tasks.indexOf(t)),0),r.consulted?QR_SERVICES.indexOf(r.service)+1:0,r.otherComplaint,r.notes,r.subspecialty,...(canonical===r.complaint?[]:[r.complaint])].map(x=>x)})]}
+function unpackQR(v){if(!Array.isArray(v)||v.length!==5||!Array.isArray(v[4]))throw Error('Invalid compact handover.');const [ai,si,created,exported,rows]=v,area=QR_AREAS[ai];return validTransfer({format:TF,version:1,area,shift:QR_SHIFTS[si],created,exported,beds:rows.map(row=>{if(!Array.isArray(row)||row.length<8||row.length>9)throw Error('Invalid bed data.');const [loc,b,choices,mask,service,otherComplaint,notes,subspecialty,original]=row;if(![0,1,2].includes(loc)||!Number.isInteger(mask)||mask<0||mask>15||!Number.isInteger(service)||service<0||service>QR_SERVICES.length||!Array.isArray(choices))throw Error('Invalid bed data.');const complaintChoices=[],complaintDetails={};for(const c of choices){if(!Array.isArray(c)||!complaints[c[0]])throw Error('Invalid complaint.');const name=complaints[c[0]];complaintChoices.push(name);complaintDetails[name]=c.slice(1).map(i=>{const d=detailOptions[name]?.[i];if(!d)throw Error('Invalid detail.');return d})}const complaint=original??complaintChoices.map(c=>c+(complaintDetails[c].length?' ('+complaintDetails[c].join(', ')+')':'')).concat(otherComplaint||[]).filter(Boolean).join(' / ');return {a:loc===0?area:loc===1?'Acute Care':'Waiting Area',b,r:{complaint,complaintChoices,complaintDetails,otherComplaint,notes,pending:tasks.filter((_,i)=>mask&(1<<i)),consulted:service>0,service:service?QR_SERVICES[service-1]:'',subspecialty}}})})}
+function qrEncode(p){const bytes=new TextEncoder().encode(JSON.stringify(packQR(p)));let binary='';for(let i=0;i<bytes.length;i+=4096)binary+=String.fromCharCode(...bytes.subarray(i,i+4096));const data=btoa(binary),count=Math.ceil(data.length/QR_PART);if(count>QR_LIMIT)throw Error('Too much data for QR. Use the endorsement data file.');const id=crc32(bytes).toString(16).padStart(8,'0');return Array.from({length:count},(_,i)=>'KKUH2:'+id+':'+(i+1)+':'+count+':'+data.slice(i*QR_PART,(i+1)*QR_PART))}
+function qrCollect(current,text){const m=/^KKUH([12]):([0-9a-f]{8}):([1-9][0-9]?):([1-9][0-9]?):([A-Za-z0-9+/=]{1,850})$/.exec(text);if(!m)throw Error('Not a supported KKUH handover QR.');const [,version,id,ps,ns,part]=m,i=Number(ps),n=Number(ns);if(n>QR_LIMIT||i>n)throw Error('Invalid QR page.');if(current&&(current.id!==id||current.n!==n||current.version!==version))throw Error('Different handover. Reset received pages before switching.');const result=current||{version,id,n,parts:new Map()};if(result.parts.has(i)&&result.parts.get(i)!==part)throw Error('Conflicting QR page. Reset and scan again.');result.parts.set(i,part);return result}
+function qrDecode(q){if(q.parts.size!==q.n)throw Error('Missing QR pages.');let b64='';for(let i=1;i<=q.n;i++)b64+=q.parts.get(i);const bytes=Uint8Array.from(atob(b64),c=>c.charCodeAt(0));if(crc32(bytes).toString(16).padStart(8,'0')!==q.id)throw Error('QR data integrity check failed.');return q.version==='1'?decodeTransfer(bytes):unpackQR(JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes)))}
 let qrPages=[],qrIndex=0,qrReceived=null,qrStream=null,qrFrame=0,qrBusy=false,qrCameraToken=0;
 function showQrPage(){
  const q=qrcode(0,'M');q.addData(qrPages[qrIndex]);q.make();const n=q.getModuleCount(),scale=5,c=el('canvas');c.width=c.height=(n+8)*scale;c.style.width='100%';c.style.maxWidth='460px';c.style.height='auto';c.style.imageRendering='pixelated';const x=c.getContext('2d');x.fillStyle='white';x.fillRect(0,0,c.width,c.height);x.fillStyle='black';for(let i=0;i<n;i++)for(let j=0;j<n;j++)if(q.isDark(i,j))x.fillRect((j+4)*scale,(i+4)*scale,scale,scale);$('qrCanvas').replaceChildren(c);$('qrPage').textContent='QR '+(qrIndex+1)+' of '+qrPages.length;$('qrPrev').disabled=qrIndex===0;$('qrNext').disabled=qrIndex===qrPages.length-1;
