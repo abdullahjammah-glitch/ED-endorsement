@@ -1,0 +1,57 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval' blob: https://cdn.jsdelivr.net; connect-src https://cdn.jsdelivr.net https://huggingface.co https://*.huggingface.co https://*.hf.co https://*.xethub.hf.co https://*.amazonaws.com; worker-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'; frame-src 'none'"><title>Local speech inference sandbox</title></head><body><script type="module">
+const ORIGIN='https://abdullahjammah-glitch.github.io';
+const MODELS={base:'Xenova/whisper-base.en',small:'Xenova/whisper-small.en'};
+let asr=null,locked=false,busy=false,started=false;
+function send(type,extra={}){parent.postMessage({type,...extra},ORIGIN)}
+// Block network resource acquisition before accepting any recording. The probe uses a public
+// fixed URL and contains no transcript/audio. A confirmed CSP violation is mandatory.
+async function lockNetwork(){
+ const policy=document.createElement('meta');policy.httpEquiv='Content-Security-Policy';
+ policy.content="default-src 'none'; connect-src 'none'; script-src 'wasm-unsafe-eval'; worker-src 'none'; object-src 'none'; img-src 'none'; media-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'";
+ document.head.append(policy);
+ await new Promise((resolve,reject)=>{
+  let timer;const listener=e=>{if(e.effectiveDirective==='connect-src'&&e.blockedURI.startsWith('https://huggingface.co')){clearTimeout(timer);document.removeEventListener('securitypolicyviolation',listener);resolve()}};
+  document.addEventListener('securitypolicyviolation',listener);
+  timer=setTimeout(()=>{document.removeEventListener('securitypolicyviolation',listener);reject(Error('Network isolation probe not confirmed'))},5000);
+  fetch('https://huggingface.co/robots.txt',{cache:'no-store'}).catch(()=>{});
+ });
+ // No WebRTC or application-level network APIs should be available during inference.
+ const deny=()=>{throw Error('Network disabled in speech sandbox')};
+ for(const key of ['fetch','XMLHttpRequest','WebSocket','EventSource','RTCPeerConnection','webkitRTCPeerConnection','WebTransport']){try{Object.defineProperty(window,key,{value:deny,writable:false,configurable:false})}catch(e){}}
+ try{Object.defineProperty(navigator,'sendBeacon',{value:deny,writable:false,configurable:false})}catch(e){}
+ locked=true;
+}
+window.addEventListener('message',async e=>{
+ if(e.source!==parent||e.origin!==ORIGIN||!e.data||typeof e.data!=='object')return;
+ const m=e.data;
+ if(m.type==='load'){
+  if(started||!Object.hasOwn(MODELS,m.model))return;started=true;
+  try{
+   send('progress',{text:'Preparing local runtime…'});
+   const {pipeline,env}=await import('https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.7.2');
+   env.allowLocalModels=false;env.useBrowserCache=false;
+   env.backends.onnx.wasm.numThreads=1;env.backends.onnx.wasm.proxy=false;
+   asr=await pipeline('automatic-speech-recognition',MODELS[m.model],{device:'wasm',dtype:'q8',progress_callback:x=>{
+    if(x.status==='progress'&&typeof x.progress==='number')send('progress',{text:'Downloading '+(x.file||'model')+' · '+Math.round(x.progress)+'%'});
+    else if(x.status==='ready')send('progress',{text:'Preparing speech model…'});
+   }});
+   // Warm up on generated silence, never on clinical data, before locking resources.
+   send('progress',{text:'Checking local inference and network lock…'});
+   await asr(new Float32Array(16000),{max_new_tokens:4,return_timestamps:false});
+   env.allowRemoteModels=false;await lockNetwork();
+   send('ready',{model:m.model});
+  }catch(err){send('error',{text:'Model setup or network isolation could not be verified. Try Base in Safari; no recording was sent.'})}
+  return;
+ }
+ if(m.type!=='transcribe'||!locked||!asr||busy)return;
+ if(!(m.audio instanceof Float32Array)||m.audio.length<3200||m.audio.length>16000*180){send('error',{id:m.id,text:'Recording length is invalid.'});return}
+ busy=true;
+ try{
+  const out=await asr(m.audio,{chunk_length_s:25,stride_length_s:4,return_timestamps:false});
+  if(!out||typeof out.text!=='string')throw Error('Invalid ASR result');
+  send('transcript',{id:m.id,text:out.text.trim()});
+ }catch(err){send('error',{id:m.id,text:'Local transcription failed. Try a shorter recording or reload Base.'})}
+ finally{m.audio.fill(0);busy=false}
+});
+send('hello');
+</script></body></html>
